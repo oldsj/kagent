@@ -85,10 +85,10 @@ jobs:
           ./core/internal/database ./core/pkg/migrations
           ./core/internal/service/session ./core/internal/service/checkpoint
           ./core/internal/grpcserver ./core/internal/httpserver/auth ./core/pkg/auth
-      - name: Test compilation and controller configuration
+      - name: Test subscription credential refresh and compilation
         run: >-
           go test -count=1
-          ./core/internal/translator/...
+          ./core/internal/controller/chatgptrefresh ./core/internal/translator/...
           ./core/internal/service/model ./core/pkg/config
           ./core/cmd/controller
       - name: Test fake native consumers
