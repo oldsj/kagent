@@ -85,12 +85,14 @@ jobs:
           ./core/internal/database ./core/pkg/migrations
           ./core/internal/service/session ./core/internal/service/checkpoint
           ./core/internal/grpcserver ./core/internal/httpserver/auth ./core/pkg/auth
-      - name: Test subscription credential refresh and compilation
+          ./core/internal/a2agateway
+      - name: Test API types, subscription credential refresh and compilation
         run: >-
           go test -count=1
           ./core/internal/controller/chatgptrefresh ./core/internal/translator/...
           ./core/internal/service/model ./core/pkg/config
           ./core/cmd/controller
+          ./api/a2a/... ./api/v1alpha3/...
       - name: Test fake native consumers
         run: >-
           go test -count=1
