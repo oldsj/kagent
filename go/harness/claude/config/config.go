@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +20,10 @@ import (
 )
 
 var agentNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// EffortLevels are the reasoning-effort values the pinned Claude Code CLI's
+// --effort flag accepts.
+var EffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
 
 const (
 	Version = 5
@@ -38,11 +44,19 @@ const (
 	AWSSessionTokenEnvName              = "AWS_SESSION_TOKEN"
 	AWSBedrockTokenEnvName              = "AWS_BEARER_TOKEN_BEDROCK"
 	AnthropicAPIKeyEnvName              = "ANTHROPIC_API_KEY"
+	ClaudeCodeOAuthTokenEnvName         = "CLAUDE_CODE_OAUTH_TOKEN"
 	AnthropicBaseURLEnvName             = "ANTHROPIC_BASE_URL"
 	VertexProjectEnvName                = "ANTHROPIC_VERTEX_PROJECT_ID"
 	VertexRegionEnvName                 = "CLOUD_ML_REGION"
 	SandboxEnvName                      = "IS_SANDBOX"
+	DisableBackgroundTasksEnvName       = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
+	DisableCronEnvName                  = "CLAUDE_CODE_DISABLE_CRON"
+	ProviderManagedByHostEnvName        = "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"
 	MCPCredentialEnvPrefix              = "KAGENT_CLAUDE_MCP_CREDENTIAL_"
+	// DefaultPostResultGrace bounds native activity after a turn's first result.
+	DefaultPostResultGrace = 120 * time.Second
+	// DefaultTurnTimeout bounds one native Claude process.
+	DefaultTurnTimeout = 2 * time.Hour
 )
 
 // OwnsEnvironment reports whether the compiler or adapter reserves name for
@@ -55,8 +69,8 @@ func OwnsEnvironment(name string) bool {
 	case ClaudeConfigDirEnvName, AdditionalInstructionsEnvName, DisableUpdatesEnvName, MaxRetriesEnvName, GoogleApplicationCredentialsEnvName,
 		GoogleCredentialsJSONEnvName, UseBedrockEnvName, UseVertexEnvName, AWSRegionEnvName,
 		AWSAccessKeyEnvName, AWSSecretKeyEnvName, AWSSessionTokenEnvName, AWSBedrockTokenEnvName,
-		AnthropicAPIKeyEnvName, AnthropicBaseURLEnvName, VertexProjectEnvName, VertexRegionEnvName,
-		SandboxEnvName, "CLAUDE_CODE_ENABLE_TELEMETRY",
+		AnthropicAPIKeyEnvName, ClaudeCodeOAuthTokenEnvName, AnthropicBaseURLEnvName, VertexProjectEnvName, VertexRegionEnvName,
+		SandboxEnvName, DisableBackgroundTasksEnvName, DisableCronEnvName, ProviderManagedByHostEnvName, "CLAUDE_CODE_ENABLE_TELEMETRY",
 		"CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", env.OTELTraces.Exporter.Name(), env.OTELMetrics.Exporter.Name(),
 		env.OTELLogs.Exporter.Name(), env.OTELLogUserPrompts.Name(), env.OTELLogToolDetails.Name(), env.OTELLogToolContent.Name(),
 		env.OTELLogAssistantResponses.Name(), env.OTELLogRawAPIBodies.Name(), "TRACEPARENT", "TRACESTATE",
@@ -88,6 +102,25 @@ type Config struct {
 	MaxEventBytes        int                      `json:"max_event_bytes"`
 	MaxStderrBytes       int                      `json:"max_stderr_bytes"`
 	InterruptGraceMillis int                      `json:"interrupt_grace_millis"`
+	// PostResultGraceMillis and TurnTimeoutMillis override the driver's
+	// execution bounds. Zero selects DefaultPostResultGrace and DefaultTurnTimeout.
+	PostResultGraceMillis int `json:"post_result_grace_millis,omitempty"`
+	TurnTimeoutMillis     int `json:"turn_timeout_millis,omitempty"`
+	// AllowBackgroundTasks and AllowScheduledTasks opt a standalone
+	// configuration in to work that outlives a tool call. The compiler leaves
+	// both off; enabling one also needs its tools removed from DisallowedTools.
+	AllowBackgroundTasks bool `json:"allow_background_tasks,omitempty"`
+	AllowScheduledTasks  bool `json:"allow_scheduled_tasks,omitempty"`
+	// DisallowedTools replaces the default set of built-in tools Claude may
+	// not use. Empty selects DefaultDisallowedTools.
+	DisallowedTools []string `json:"disallowed_tools,omitempty"`
+}
+
+// DefaultDisallowedTools are built-in tools that schedule work beyond the
+// turn that called them. A headless turn ends with its process, so that work
+// would be lost without the caller knowing.
+func DefaultDisallowedTools() []string {
+	return []string{"ScheduleWakeup", "Monitor", "CronCreate", "CronList", "CronDelete", "RemoteTrigger"}
 }
 
 // MCPServer is one compiler-owned direct remote server. Claude's strict MCP
@@ -98,6 +131,15 @@ type MCPServer struct {
 	URL             string            `json:"url"`
 	Headers         map[string]string `json:"headers,omitempty"`
 	RequireApproval bool              `json:"require_approval,omitempty"`
+	// Tools is the binding's tool selection, as the server names the tools.
+	// When set, the harness's PreToolUse hook denies every other tool of the
+	// server at call time. Empty exposes every tool.
+	Tools []string `json:"tools,omitempty"`
+	// DisallowedTools names the server's MCP tools Claude may not see, as the
+	// server reports them. The compiler sets it to the discovered tools a
+	// binding does not select, when discovery is current, so the model is not
+	// offered tools the hook would deny.
+	DisallowedTools []string `json:"disallowed_tools,omitempty"`
 }
 
 // Agent is one compiler-owned local Claude subagent passed through --agents.
@@ -172,6 +214,22 @@ func (c Config) Validate() error {
 	if c.MaxEventBytes <= 0 || c.MaxStderrBytes <= 0 || c.InterruptGraceMillis <= 0 {
 		return fmt.Errorf("event, stderr, and interrupt grace limits must be positive")
 	}
+	for _, limit := range []struct {
+		name   string
+		millis int
+	}{
+		{"post_result_grace_millis", c.PostResultGraceMillis},
+		{"turn_timeout_millis", c.TurnTimeoutMillis},
+	} {
+		if limit.millis < 0 || int64(limit.millis) > math.MaxInt64/int64(time.Millisecond) {
+			return fmt.Errorf("%s must be a duration in milliseconds", limit.name)
+		}
+	}
+	for _, tool := range c.DisallowedTools {
+		if !agentNamePattern.MatchString(tool) {
+			return fmt.Errorf("disallowed tool %q must be a bare tool name", tool)
+		}
+	}
 	if err := c.RuntimeTelemetry.Validate(); err != nil {
 		return err
 	}
@@ -199,6 +257,16 @@ func (c Config) Validate() error {
 		for header, value := range server.Headers {
 			if strings.TrimSpace(header) == "" || strings.TrimSpace(value) == "" {
 				return fmt.Errorf("claude MCP server %q headers require non-empty names and values", name)
+			}
+		}
+		for _, tool := range server.DisallowedTools {
+			if strings.TrimSpace(tool) == "" {
+				return fmt.Errorf("claude MCP server %q disallows an empty tool name", name)
+			}
+		}
+		for _, tool := range server.Tools {
+			if strings.TrimSpace(tool) == "" {
+				return fmt.Errorf("claude MCP server %q selects an empty tool name", name)
 			}
 		}
 	}
@@ -240,4 +308,70 @@ func (c Config) MCPConfigJSON() ([]byte, error) {
 
 func (c Config) InterruptGrace() time.Duration {
 	return time.Duration(c.InterruptGraceMillis) * time.Millisecond
+}
+
+// PostResultGrace bounds native activity after a turn's first result.
+func (c Config) PostResultGrace() time.Duration {
+	if c.PostResultGraceMillis == 0 {
+		return DefaultPostResultGrace
+	}
+	return time.Duration(c.PostResultGraceMillis) * time.Millisecond
+}
+
+// TurnTimeout bounds one native Claude process.
+func (c Config) TurnTimeout() time.Duration {
+	if c.TurnTimeoutMillis == 0 {
+		return DefaultTurnTimeout
+	}
+	return time.Duration(c.TurnTimeoutMillis) * time.Millisecond
+}
+
+// DisallowedBuiltinTools is the effective list of built-in tools Claude may not use.
+func (c Config) DisallowedBuiltinTools() []string {
+	if len(c.DisallowedTools) == 0 {
+		return DefaultDisallowedTools()
+	}
+	return c.DisallowedTools
+}
+
+// EffectiveDisallowedTools is every tool name Claude may not use: the
+// built-in tools, then each MCP server's unselected tools under the
+// mcp__<server>__<tool> name Claude gives them.
+func (c Config) EffectiveDisallowedTools() []string {
+	tools := slices.Clone(c.DisallowedBuiltinTools())
+	var mcp []string
+	for name, server := range c.MCPServers {
+		for _, tool := range server.DisallowedTools {
+			mcp = append(mcp, MCPToolName(name, tool))
+		}
+	}
+	slices.Sort(mcp)
+	return append(tools, slices.Compact(mcp)...)
+}
+
+// MCPToolSelections maps each server with a tool selection to the native
+// names (mcp__<server>__<tool>) of the tools it allows.
+func (c Config) MCPToolSelections() map[string][]string {
+	selections := map[string][]string{}
+	for name, server := range c.MCPServers {
+		if len(server.Tools) == 0 {
+			continue
+		}
+		allowed := make([]string, 0, len(server.Tools))
+		for _, tool := range server.Tools {
+			allowed = append(allowed, MCPToolName(name, tool))
+		}
+		slices.Sort(allowed)
+		selections[name] = slices.Compact(allowed)
+	}
+	return selections
+}
+
+var nonNativeToolNameCharacters = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+
+// MCPToolName is the name Claude Code gives a server's tool: mcp__<server>__<tool>,
+// with every character other than letters, digits, underscore and hyphen
+// replaced by an underscore.
+func MCPToolName(server, tool string) string {
+	return "mcp__" + nonNativeToolNameCharacters.ReplaceAllString(server, "_") + "__" + nonNativeToolNameCharacters.ReplaceAllString(tool, "_")
 }

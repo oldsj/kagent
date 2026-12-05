@@ -64,6 +64,13 @@ func (w gatewayTestWorkflow) Revert(_ context.Context, session *apiv1.Session) (
 	return session, nil
 }
 
+// WakeRuntime stands in for Substrate's ResumeActor, which a not-accepted send
+// uses to learn why the runtime did not take the input.
+func (w gatewayTestWorkflow) WakeRuntime(context.Context, *apiv1.Session) error {
+	w.store.wakeCalls++
+	return w.store.wakeErr
+}
+
 func (gatewayTestWorkflow) Create(_ context.Context, session *apiv1.Session) (*apiv1.Session, error) {
 	return session, nil
 }

@@ -99,6 +99,12 @@ A rejected send carries A2A `ErrorInfo.metadata.reason=KAGENT_SEND_NOT_ACCEPTED`
 (and `retryAfterMs=100`) only if no dispatch occurred, or the unused attempt was
 atomically revoked and its input was never persisted. Clients may retry that
 response with the same message. They must not blindly retry transport errors.
+When the runtime refused the input, the interaction service asks Substrate to wake
+the Session's Actor through the control API: ingress reports a full worker pool
+only as an unavailable runtime. If no worker has room, the refusal adds
+`metadata.cause=runtime_capacity` and `retryAfterMs=30000`, and the gateway logs
+it with the Session ID. The reason stays `KAGENT_SEND_NOT_ACCEPTED`, so retrying
+is still safe; it succeeds once another runtime idles and frees room.
 Persistence and revocation serialize on the session; an ambiguous outcome stays
 an error, and previously accepted input is recovered only from its own saved task.
 Uncertain issued work remains claimed; it cannot safely be reassigned just because
@@ -109,7 +115,15 @@ requires `expected_head_task_id`, the terminal task the caller intends to captur
 The store checks that boundary atomically. `FailedPrecondition` includes a
 `google.rpc.ErrorInfo` in domain `kagent.dev`: `KAGENT_CHECKPOINT_SNAPSHOT_PENDING`
 permits retry with the same request and task IDs; `KAGENT_CHECKPOINT_CONVERSATION_ADVANCED`
-requires refreshing the conversation and choosing a new boundary. The UI retries
+requires refreshing the conversation and choosing a new boundary.
+`KAGENT_CHECKPOINT_RUNTIME_NOT_SUSPENDED` means the Actor was running, so there
+was no stable snapshot to copy; `KAGENT_CHECKPOINT_FAILED` means the snapshot copy
+failed and was cleaned up. Both record the request as failed: retrying the same
+request ID returns `KAGENT_CHECKPOINT_FAILED` with the original message, so a new
+attempt needs a new request ID. Only `READY` checkpoints are acknowledged; a
+replay never returns a checkpoint that Get, List, or Fork would report missing.
+`Unavailable` is reserved for attempts left `CREATING` (tag cleanup or
+finalization failed), which the same request ID resumes. The UI retries
 only the pending reason, for at most 30 seconds. A checkpoint reservation
 blocks both new turns and idle lifecycle work while the snapshot is retained.
 

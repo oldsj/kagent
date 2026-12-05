@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -149,7 +150,8 @@ func TestNewMaterializesApprovalSettings(t *testing.T) {
 	cfg.StrictVersion = false
 	cfg.MCPServers = map[string]config.MCPServer{
 		"protected": {Type: "http", URL: "https://mcp.example.com/write", RequireApproval: true},
-		"readonly":  {Type: "http", URL: "https://mcp.example.com/read"},
+		// The binding left these out of its tools list.
+		"readonly": {Type: "http", URL: "https://mcp.example.com/read", Tools: []string{"read_thing"}, DisallowedTools: []string{"open.door", "approve"}},
 	}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
@@ -174,11 +176,48 @@ func TestNewMaterializesApprovalSettings(t *testing.T) {
 		Hooks struct {
 			PreToolUse []struct {
 				Matcher string `json:"matcher"`
+				Hooks   []struct {
+					URL     string            `json:"url"`
+					Headers map[string]string `json:"headers"`
+				} `json:"hooks"`
 			} `json:"PreToolUse"`
 		} `json:"hooks"`
 	}
 	if err := json.Unmarshal(settings, &approvalSettings); err != nil {
 		t.Fatal(err)
+	}
+	// The PreToolUse hook enforces the readonly binding's tools list.
+	hookDecision := func(tool string) string {
+		t.Helper()
+		hook := approvalSettings.Hooks.PreToolUse[0].Hooks[0]
+		body := fmt.Sprintf(`{"session_id":"s","hook_event_name":"PreToolUse","tool_use_id":"call-%s","tool_name":%q,"tool_input":{}}`, tool, tool)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, hook.URL, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range hook.Headers {
+			req.Header.Set(name, value)
+		}
+		response, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var output struct {
+			Specific struct {
+				Decision string `json:"permissionDecision"`
+			} `json:"hookSpecificOutput"`
+		}
+		if err := json.NewDecoder(response.Body).Decode(&output); err != nil {
+			t.Fatal(err)
+		}
+		return output.Specific.Decision
+	}
+	if got := hookDecision("mcp__readonly__approve"); got != "deny" {
+		t.Fatalf("unselected readonly tool decision = %q, want deny", got)
+	}
+	if got := hookDecision("mcp__readonly__read_thing"); got != "" {
+		t.Fatalf("selected readonly tool decision = %q, want none", got)
 	}
 	if !slices.Equal(approvalSettings.Permissions.Ask, []string{"AskUserQuestion", "mcp__protected__*"}) || len(approvalSettings.Hooks.PreToolUse) != 1 || approvalSettings.Hooks.PreToolUse[0].Matcher != "*" {
 		t.Fatalf("invalid durable approval settings: %s", settings)
@@ -208,8 +247,12 @@ func TestNewMaterializesApprovalSettings(t *testing.T) {
 	}
 	args := strings.Join(runner.Args(runtime.Turn{Prompt: "test"}), "\n")
 	for _, required := range []string{
-		"--setting-sources\n\n",
-		"--add-dir\n" + filepath.Join(durableDir, "workspace"),
+		// Only the adapter-owned user scope loads; the checkout supplies
+		// context and skills, never settings.
+		"--setting-sources\nuser\n",
+		"--add-dir\n" + runnerWorkspace(t, runner),
+		"--plugin-dir\n" + filepath.Join(ephemeralDir, "workspace-skills"),
+		"--disallowedTools\nScheduleWakeup,Monitor,CronCreate,CronList,CronDelete,RemoteTrigger,mcp__readonly__approve,mcp__readonly__open_door\n",
 		"--settings\n" + filepath.Join(ephemeralDir, "settings.json"),
 		"--dangerously-skip-permissions",
 		"--permission-prompt-tool\nmcp__" + approvalMCPServerName + "__approve",
@@ -353,5 +396,86 @@ func TestLargeSystemPromptIsDeliveredThroughFile(t *testing.T) {
 	}
 	if slices.Contains(args, prompt) || slices.Contains(args, "--append-system-prompt") {
 		t.Fatal("system prompt is still passed inline")
+	}
+}
+
+// runnerWorkspace reads the workspace back from the driver's own arguments, so
+// the assertion holds whatever directory the test configured.
+func runnerWorkspace(t *testing.T, runner interface{ Args(runtime.Turn) []string }) string {
+	t.Helper()
+	args := runner.Args(runtime.Turn{Prompt: "test"})
+	for i, arg := range args {
+		if arg == "--add-dir" && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	t.Fatalf("arguments have no --add-dir: %v", args)
+	return ""
+}
+
+func TestWorkspaceSkillsPluginLinksCheckoutSkills(t *testing.T) {
+	ephemeral, workspace := t.TempDir(), t.TempDir()
+	for range 2 { // A restart replaces the link rather than failing on it.
+		root, err := materializeWorkspaceSkills(ephemeral, workspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest, err := os.ReadFile(filepath.Join(root, ".claude-plugin", "plugin.json"))
+		if err != nil || string(manifest) != `{"name":"workspace"}` {
+			t.Fatalf("plugin manifest = %q, %v; want a name and no hooks or MCP servers", manifest, err)
+		}
+		target, err := os.Readlink(filepath.Join(root, "skills"))
+		if err != nil || target != filepath.Join(workspace, ".claude", "skills") {
+			t.Fatalf("skills link = %q, %v", target, err)
+		}
+	}
+}
+
+// The headless policy reaches the native process whatever the Actor's own
+// environment says: background and scheduled work stay off unless the
+// configuration opts in, and the provider and workspace-memory switches are
+// always the adapter's.
+func TestHeadlessPolicyReachesClaudeProcess(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		t.Run(map[bool]string{false: "safe defaults", true: "explicit opt in"}[allow], func(t *testing.T) {
+			dir := t.TempDir()
+			want := map[bool]string{false: "1 1 1 1", true: "0 0 1 1"}[allow]
+			executable := filepath.Join(dir, "claude")
+			script := fmt.Sprintf("#!/bin/sh\n[ \"$%s $%s $%s $%s\" = \"%s\" ] || exit 42\necho %s\n",
+				config.DisableBackgroundTasksEnvName, config.DisableCronEnvName, config.ProviderManagedByHostEnvName, config.AdditionalInstructionsEnvName,
+				want, config.PinnedClaudeVersion)
+			if err := os.WriteFile(executable, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := config.Production("", "")
+			cfg.ClaudeExecutable = executable
+			cfg.AllowBackgroundTasks, cfg.AllowScheduledTasks = allow, allow
+			if allow {
+				cfg.DisallowedTools = []string{"RemoteTrigger"}
+			}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runner, err := New(t.Context(), Input{
+				ConfigJSON: raw, Workspace: filepath.Join(dir, "workspace"), DurableDir: filepath.Join(dir, "data"), EphemeralDir: filepath.Join(dir, "generated"),
+				Environment: []string{
+					config.DisableBackgroundTasksEnvName + "=wrong", config.DisableCronEnvName + "=wrong",
+					config.ProviderManagedByHostEnvName + "=0", config.AdditionalInstructionsEnvName + "=0",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = runner.Close() })
+			if err := runner.Validate(t.Context()); err != nil {
+				t.Fatalf("native process did not receive the headless policy: %v", err)
+			}
+			args := strings.Join(runner.Args(runtime.Turn{Prompt: "hello"}), "\n") + "\n"
+			wantTools := map[bool]string{false: "ScheduleWakeup,Monitor,CronCreate,CronList,CronDelete,RemoteTrigger", true: "RemoteTrigger"}[allow]
+			if !strings.Contains(args, "--disallowedTools\n"+wantTools+"\n") {
+				t.Fatalf("arguments = %s, want disallowed tools %s", args, wantTools)
+			}
+		})
 	}
 }

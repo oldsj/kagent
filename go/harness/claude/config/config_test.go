@@ -17,6 +17,9 @@ func TestOwnsEnvironment(t *testing.T) {
 		ClaudeConfigDirEnvName,
 		AdditionalInstructionsEnvName,
 		MaxRetriesEnvName,
+		ProviderManagedByHostEnvName,
+		DisableBackgroundTasksEnvName,
+		DisableCronEnvName,
 		"CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
 		"OTEL_TRACES_EXPORTER",
 		"OTEL_LOG_RAW_API_BODIES",
@@ -190,5 +193,77 @@ func TestParseAcceptsConfigWithoutRuntimeTelemetry(t *testing.T) {
 	}
 	if config.RuntimeTelemetry.CaptureLimit() != 0 {
 		t.Fatal("capture is enabled without a telemetry section")
+	}
+}
+
+func TestExecutionBoundsDefaultAndOverride(t *testing.T) {
+	cfg := Production("claude-test", "help")
+	if cfg.PostResultGrace() != DefaultPostResultGrace || cfg.TurnTimeout() != DefaultTurnTimeout {
+		t.Fatalf("defaults = %v, %v", cfg.PostResultGrace(), cfg.TurnTimeout())
+	}
+	if !reflect.DeepEqual(cfg.DisallowedBuiltinTools(), DefaultDisallowedTools()) {
+		t.Fatalf("disallowed tools = %v", cfg.DisallowedBuiltinTools())
+	}
+	cfg.PostResultGraceMillis, cfg.TurnTimeoutMillis, cfg.DisallowedTools = 1500, 60000, []string{"Monitor"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PostResultGrace().Milliseconds() != 1500 || cfg.TurnTimeout().Milliseconds() != 60000 || !reflect.DeepEqual(cfg.DisallowedBuiltinTools(), []string{"Monitor"}) {
+		t.Fatalf("overrides = %v, %v, %v", cfg.PostResultGrace(), cfg.TurnTimeout(), cfg.DisallowedBuiltinTools())
+	}
+	for name, mutate := range map[string]func(*Config){
+		"negative grace":   func(c *Config) { c.PostResultGraceMillis = -1 },
+		"negative timeout": func(c *Config) { c.TurnTimeoutMillis = -1 },
+		"tool with rule":   func(c *Config) { c.DisallowedTools = []string{"Bash(rm:*)"} },
+	} {
+		invalid := Production("claude-test", "help")
+		mutate(&invalid)
+		if err := invalid.Validate(); err == nil {
+			t.Errorf("%s: Validate accepted the configuration", name)
+		}
+	}
+}
+
+func TestEffectiveDisallowedToolsNamesUnselectedMCPTools(t *testing.T) {
+	cfg := Production("claude-test", "help")
+	cfg.DisallowedTools = []string{"Monitor"}
+	cfg.MCPServers = map[string]MCPServer{
+		"tools":    {Type: "http", URL: "https://mcp.example.com/mcp", DisallowedTools: []string{"write.thing", "delete thing"}},
+		"approval": {Type: "http", URL: "https://mcp.example.com/mcp", DisallowedTools: []string{"read_thing"}},
+		"all":      {Type: "http", URL: "https://mcp.example.com/all"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Monitor", "mcp__approval__read_thing", "mcp__tools__delete_thing", "mcp__tools__write_thing"}
+	if got := cfg.EffectiveDisallowedTools(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("EffectiveDisallowedTools() = %v, want %v", got, want)
+	}
+	if got := cfg.DisallowedBuiltinTools(); !reflect.DeepEqual(got, []string{"Monitor"}) {
+		t.Fatalf("EffectiveDisallowedTools() changed the built-in list: %v", got)
+	}
+
+	cfg.MCPServers["tools"] = MCPServer{Type: "http", URL: "https://mcp.example.com/mcp", DisallowedTools: []string{" "}}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "empty tool name") {
+		t.Fatalf("Validate() = %v, want an empty tool name error", err)
+	}
+}
+
+func TestMCPToolSelectionsUseNativeNames(t *testing.T) {
+	cfg := Production("claude-test", "help")
+	cfg.MCPServers = map[string]MCPServer{
+		"opencozy":          {Type: "http", URL: "https://mcp.example.com/mcp", Tools: []string{"list_tvs", "close.tvs", "list_tvs"}},
+		"opencozy-approval": {Type: "http", URL: "https://mcp.example.com/mcp", RequireApproval: true},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{"opencozy": {"mcp__opencozy__close_tvs", "mcp__opencozy__list_tvs"}}
+	if got := cfg.MCPToolSelections(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("MCPToolSelections() = %v, want %v", got, want)
+	}
+	cfg.MCPServers["opencozy"] = MCPServer{Type: "http", URL: "https://mcp.example.com/mcp", Tools: []string{""}}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "selects an empty tool name") {
+		t.Fatalf("Validate() = %v, want an empty tool name error", err)
 	}
 }

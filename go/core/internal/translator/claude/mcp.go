@@ -54,7 +54,8 @@ func (c *Compiler) compileMCP(
 			return mcpCompilation{}, translator.NewValidationError("RemoteMCPServer %q is bound more than once", server.Name)
 		}
 
-		if warning := mcpSelectionWarning(tool.Binding.Tools, server); warning != "" {
+		selected, disallowed, warning := mcpToolSelection(tool.Binding.Tools, server)
+		if warning != "" {
 			result.warnings = append(result.warnings, warning)
 		}
 		transport, compatibilityWarning, err := claudeMCPTransport(server)
@@ -78,7 +79,7 @@ func (c *Compiler) compileMCP(
 
 		result.servers[name] = claudeconfig.MCPServer{
 			Type: transport, URL: server.Spec.URL, Headers: headers,
-			RequireApproval: tool.Binding.RequireApproval,
+			RequireApproval: tool.Binding.RequireApproval, Tools: selected, DisallowedTools: disallowed,
 		}
 		result.environment = append(result.environment, headerEnvironment...)
 		result.egress = append(result.egress, hostname)
@@ -86,27 +87,36 @@ func (c *Compiler) compileMCP(
 	return result, nil
 }
 
-func mcpSelectionWarning(selectedTools []string, server *v1alpha3.RemoteMCPServer) string {
+// mcpToolSelection compiles a binding's tools list. The harness enforces the
+// selection at call time, so it holds without discovery and for tools the
+// server adds later. When discovery is current, the discovered tools the
+// binding leaves out are also disallowed, so Claude is not offered them.
+func mcpToolSelection(selectedTools []string, server *v1alpha3.RemoteMCPServer) (selected, disallowed []string, warning string) {
 	if len(selectedTools) == 0 {
-		return ""
+		return nil, nil, ""
 	}
-	selected := append([]string(nil), selectedTools...)
+	selected = append([]string(nil), selectedTools...)
 	slices.Sort(selected)
 	selected = slices.Compact(selected)
 	discovered, current := currentDiscoveredToolNames(server)
-	if current && slices.Equal(selected, discovered) {
-		return ""
-	}
 	if !current {
-		return fmt.Sprintf(
-			"Claude RemoteMCPServer %q cannot verify selected tools %v because no current discovered tool set is available; exposing the whole server",
-			server.Name, selected,
-		)
+		return selected, nil, ""
 	}
-	return fmt.Sprintf(
-		"Claude RemoteMCPServer %q does not support partial tool selection: selected %v, discovered %v; exposing the whole server",
-		server.Name, selected, discovered,
-	)
+	for _, name := range discovered {
+		if !slices.Contains(selected, name) {
+			disallowed = append(disallowed, name)
+		}
+	}
+	var missing []string
+	for _, name := range selected {
+		if !slices.Contains(discovered, name) {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) != 0 {
+		warning = fmt.Sprintf("Claude RemoteMCPServer %q does not offer selected tools %v", server.Name, missing)
+	}
+	return selected, disallowed, warning
 }
 
 func currentDiscoveredToolNames(server *v1alpha3.RemoteMCPServer) ([]string, bool) {

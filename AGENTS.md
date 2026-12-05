@@ -126,6 +126,44 @@ Common commands:
 | Create a Kind cluster | `make create-kind-cluster` |
 | Install into Kind | `make kagent-cli-install` |
 
+### In a Mainloop workspace (the oldsj/kagent fork)
+
+A Mainloop task workspace is a small microVM, so the fork's CI runs the heavy checks on
+GitHub-hosted runners:
+
+1. **Quick loop in the workspace:** `go build ./...` from `go/`, `go vet` and `go test` for the
+   packages you changed (`-race` only when the change touches concurrency), and generation if you
+   changed an API or protobuf. Do not run `make -C go test`, E2E, Kind or image builds there.
+2. **Push once**, when the quick loop passes. Fork pull requests target `mainloop-upstream`;
+   `.github/workflows/mainloop-fork-ci.yaml` runs on them, and a newer push cancels the older run.
+3. **Wait without holding the turn:** call Mainloop's `watch_checks` on the pull request and end
+   your turn; one message brings the result and the failed checks' output.
+4. **Escalate** after three failed CI rounds on the same check: report `outcome=blocked`.
+
+Upstream's `ci.yaml` runs only for `main` and `release/**`, and its `blacksmith-*` jobs get no
+runner on the fork, so a fork pull request against `main` stays pending.
+
+### Fork patches
+
+`mainloop-upstream` is upstream `main` plus only these patches, one commit (or a short series)
+each. Every commit names its consumer. Merge upstream `main` in; do not add a patch without a
+named consumer, and drop a patch as soon as upstream carries the same behavior.
+
+| Patch | Consumer |
+| ----- | -------- |
+| Fork CI and image publishing (from #58, #64, #89, #97, #98, #106, #116) | infrastructure: every kagent image, chart and CRD pin |
+| Service-account-only auth mode and service-account allowlist (#59) | Mainloop's kagent control client and the other service-account callers (infrastructure prod values) |
+| Subscription auth: Claude OAuth token, ChatGPT account, credential refresh (#60) | infrastructure ModelConfigs for the Claude and Codex subscription Harnesses |
+| Claude settings scope and checkout skills (#61, part 3) | Mainloop workspaces: CLAUDE.md, skills and settings in the task checkout |
+| Claude process-tree supervision and turn bounds (#61, part 1) | every Claude turn Mainloop runs; no orphaned `claude -p` or stuck turn |
+| Orchestration-health artifacts from Claude turns (#61, part 2) | Mainloop's Insights page (orchestration-health artifacts) |
+| Per-turn model and effort override (#69, process driver and Codex only) | Mainloop /model, /effort, role defaults and delegate model/effort |
+| Harness `spec.resources` (#93) | infrastructure: per-Harness CPU and memory sizes |
+| Checkpoint replay never acknowledges a failed checkpoint (#94) | Mainloop's checkpoint client |
+| Claude user message with string content (#105) | every Claude turn (a replayed prompt failed the turn) |
+| `cause=runtime_capacity` on a not-accepted send (#114) | Mainloop's delivery retry when the worker pool is full |
+| Enforce a binding's MCP `tools` list for Claude (#121, #122) | infrastructure: OpenCozy's split ungated and approval bindings |
+
 ## 8. Contribution Requirements
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md). In particular:

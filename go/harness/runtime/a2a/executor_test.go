@@ -136,6 +136,98 @@ func TestExecuteStreamsCompletesAndPersistsSession(t *testing.T) {
 	}
 }
 
+func TestExecuteMapsTurnModelAndEffortOverride(t *testing.T) {
+	var turn runtime.Turn
+	executor, err := New(fakeRunner{run: func(_ context.Context, got runtime.Turn, _ runtime.EventSink) (runtime.Outcome, error) {
+		turn = got
+		return runtime.Outcome{}, nil
+	}}, &fakeContinuation{}, tracing.RuntimeTelemetry{}, "low", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := requestContext("task-override", "hello")
+	reqCtx.Message.Metadata = map[string]any{
+		apia2a.ModelMetadataKey:  "claude-opus-5",
+		apia2a.EffortMetadataKey: "high",
+	}
+	_, errs := collect(executor.Execute(t.Context(), reqCtx))
+	if len(errs) != 0 {
+		t.Fatalf("Execute() errors = %v", errs)
+	}
+	if turn.Model != "claude-opus-5" || turn.Effort != "high" {
+		t.Fatalf("turn = %#v", turn)
+	}
+}
+
+func TestExecuteTreatsEmptyTurnOverrideAsDefault(t *testing.T) {
+	var turn runtime.Turn
+	executor, err := New(fakeRunner{run: func(_ context.Context, got runtime.Turn, _ runtime.EventSink) (runtime.Outcome, error) {
+		turn = got
+		return runtime.Outcome{}, nil
+	}}, &fakeContinuation{}, tracing.RuntimeTelemetry{}, "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := requestContext("task-empty-override", "hello")
+	reqCtx.Message.Metadata = map[string]any{
+		apia2a.ModelMetadataKey:  "",
+		apia2a.EffortMetadataKey: "",
+	}
+	_, errs := collect(executor.Execute(t.Context(), reqCtx))
+	if len(errs) != 0 {
+		t.Fatalf("Execute() errors = %v", errs)
+	}
+	if turn.Model != "" || turn.Effort != "" {
+		t.Fatalf("turn = %#v", turn)
+	}
+}
+
+func TestExecuteRejectsInvalidTurnModelOverrideBeforeStarting(t *testing.T) {
+	started := false
+	executor, err := New(fakeRunner{run: func(context.Context, runtime.Turn, runtime.EventSink) (runtime.Outcome, error) {
+		started = true
+		return runtime.Outcome{}, nil
+	}}, &fakeContinuation{}, tracing.RuntimeTelemetry{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := requestContext("task-bad-model", "hello")
+	reqCtx.Message.Metadata = map[string]any{apia2a.ModelMetadataKey: "not a valid model!"}
+	events, errs := collect(executor.Execute(t.Context(), reqCtx))
+	if len(errs) != 1 || a2atype.ErrorReason(errs[0]) != a2atype.ErrorReason(a2atype.ErrInvalidRequest) {
+		t.Fatalf("Execute() errors = %v", errs)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected no events before an invalid turn starts, got %#v", events)
+	}
+	if started {
+		t.Fatal("runner started despite an invalid model override")
+	}
+}
+
+func TestExecuteRejectsUnsupportedTurnEffortOverrideBeforeStarting(t *testing.T) {
+	started := false
+	executor, err := New(fakeRunner{run: func(context.Context, runtime.Turn, runtime.EventSink) (runtime.Outcome, error) {
+		started = true
+		return runtime.Outcome{}, nil
+	}}, &fakeContinuation{}, tracing.RuntimeTelemetry{}, "low", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqCtx := requestContext("task-bad-effort", "hello")
+	reqCtx.Message.Metadata = map[string]any{apia2a.EffortMetadataKey: "ultra"}
+	events, errs := collect(executor.Execute(t.Context(), reqCtx))
+	if len(errs) != 1 || a2atype.ErrorReason(errs[0]) != a2atype.ErrorReason(a2atype.ErrInvalidRequest) {
+		t.Fatalf("Execute() errors = %v", errs)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected no events before an invalid turn starts, got %#v", events)
+	}
+	if started {
+		t.Fatal("runner started despite an unsupported effort override")
+	}
+}
+
 func TestExecutePreservesTextAndToolOrder(t *testing.T) {
 	executor, err := New(fakeRunner{run: func(_ context.Context, _ runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
 		steps := []func() error{
@@ -682,4 +774,121 @@ func TestDependencyCancellationReportsTaskFailure(t *testing.T) {
 			require.Contains(t, last.Status.Message.Parts[0].Text(), test.message)
 		})
 	}
+}
+
+func TestTerminalFailureAndDeadlineReachTaskStatus(t *testing.T) {
+	deadline, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+	for _, test := range []struct {
+		name    string
+		ctx     context.Context
+		run     func(context.Context) error
+		message string
+	}{
+		{name: "vetted terminal failure", ctx: t.Context(), run: func(context.Context) error {
+			return runtime.NewTerminalFailure("provider rejected request", errors.New("exit status 1: raw stderr"))
+		}, message: "provider rejected request"},
+		{name: "terminal failure withholds credentials", ctx: t.Context(), run: func(context.Context) error {
+			return runtime.NewTerminalFailure("Authorization: Bearer abc", nil)
+		}, message: "upstream error (details withheld: possible credential)"},
+		// No cancel request publishes for an execution that outlives its own
+		// deadline, so the executor reports it.
+		{name: "execution deadline", ctx: deadline, run: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}, message: "Harness execution deadline exceeded"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			executor, err := New(fakeRunner{run: func(ctx context.Context, _ runtime.Turn, _ runtime.EventSink) (runtime.Outcome, error) {
+				return runtime.Outcome{}, test.run(ctx)
+			}}, &fakeContinuation{}, tracing.RuntimeTelemetry{})
+			require.NoError(t, err)
+			events, errs := collect(executor.Execute(test.ctx, requestContext("task-1", "hello")))
+			require.Empty(t, errs)
+			require.NotEmpty(t, events)
+			last := events[len(events)-1].(*a2atype.TaskStatusUpdateEvent)
+			require.Equal(t, a2atype.TaskStateFailed, last.Status.State)
+			require.Equal(t, test.message, last.Status.Message.Parts[0].Text())
+		})
+	}
+}
+
+func TestHealthArtifactsPrecedeTheStatusTheyDescribe(t *testing.T) {
+	health := func(sequence int64) runtime.HealthEvent {
+		return runtime.HealthEvent{SchemaVersion: runtime.HealthSchema, EventID: fmt.Sprintf("epoch:%d", sequence), Sequence: sequence, Kind: "turn"}
+	}
+	executor, err := New(fakeRunner{run: func(_ context.Context, _ runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
+		observer := sink.(runtime.HealthSink)
+		require.NoError(t, observer.Health(health(1)))
+		require.NoError(t, sink.TextDelta(runtime.TextDelta{Text: "hello"}))
+		require.NoError(t, observer.Health(health(2)))
+		require.Error(t, observer.Health(runtime.HealthEvent{Sequence: 3}), "an event without identity is refused")
+		return runtime.Outcome{}, nil
+	}}, &fakeContinuation{}, tracing.RuntimeTelemetry{})
+	require.NoError(t, err)
+	events, errs := collect(executor.Execute(t.Context(), requestContext("task-1", "hello")))
+	require.Empty(t, errs)
+	var order []string
+	for _, event := range events {
+		switch event := event.(type) {
+		case *a2atype.TaskArtifactUpdateEvent:
+			if event.Artifact.Name != runtime.HealthSchema {
+				order = append(order, "text")
+				continue
+			}
+			data := event.Artifact.Parts[0].Data().(map[string]any)
+			require.Equal(t, "task-1", data["a2a_task_id"])
+			require.NotEmpty(t, data["runtime_session_id"])
+			require.Equal(t, string(event.Artifact.ID), data["event_id"])
+			order = append(order, "health:"+string(event.Artifact.ID))
+		case *a2atype.TaskStatusUpdateEvent:
+			if event.Status.State.Terminal() {
+				order = append(order, string(event.Status.State))
+			}
+		}
+	}
+	require.Equal(t, []string{"health:epoch:1", "text", "health:epoch:2", string(a2atype.TaskStateCompleted)}, order)
+}
+
+// A consumer orders a task's history and artifacts by timeline position, and
+// falls back to an unordered listing when any one of them has none.
+func TestHealthArtifactsTakeTheirPlaceOnTheTimeline(t *testing.T) {
+	t.Run("Given a turn observed before and after its output, when the executor publishes it, assert that every artifact follows the previous one on the timeline", func(t *testing.T) {
+		health := func(sequence int64) runtime.HealthEvent {
+			return runtime.HealthEvent{SchemaVersion: runtime.HealthSchema, EventID: fmt.Sprintf("epoch:%d", sequence), Sequence: sequence, Kind: "turn"}
+		}
+		executor, err := New(fakeRunner{run: func(_ context.Context, _ runtime.Turn, sink runtime.EventSink) (runtime.Outcome, error) {
+			observer := sink.(runtime.HealthSink)
+			require.NoError(t, observer.Health(health(1)))
+			require.NoError(t, sink.TextDelta(runtime.TextDelta{Text: "hello"}))
+			require.NoError(t, sink.ToolCall(runtime.ToolCall{ID: "tool-1", Name: "Read"}))
+			require.NoError(t, observer.Health(health(2)))
+			require.NoError(t, sink.ToolResult(runtime.ToolResult{ID: "tool-1", Name: "Read", Result: "ok"}))
+			require.NoError(t, observer.Health(health(3)))
+			return runtime.Outcome{}, nil
+		}}, &fakeContinuation{}, tracing.RuntimeTelemetry{})
+		require.NoError(t, err)
+
+		events, errs := collect(executor.Execute(t.Context(), requestContext("task-1", "hello")))
+
+		require.Empty(t, errs)
+		var published []string
+		var previous time.Time
+		for _, event := range events {
+			update, ok := event.(*a2atype.TaskArtifactUpdateEvent)
+			if !ok {
+				continue
+			}
+			kind := "output"
+			if update.Artifact.Name == runtime.HealthSchema {
+				kind = "health"
+			}
+			published = append(published, kind)
+			position, ok := apia2a.TimelinePosition(update.Artifact)
+			require.Truef(t, ok, "%s artifact %s has no timeline position", kind, update.Artifact.ID)
+			require.Truef(t, position.After(previous), "%s artifact %s at %s does not follow %s", kind, update.Artifact.ID, position, previous)
+			previous = position
+		}
+		require.Equal(t, []string{"health", "output", "output", "health", "output", "health"}, published)
+	})
 }

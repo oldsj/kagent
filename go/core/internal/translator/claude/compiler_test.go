@@ -54,6 +54,23 @@ func TestCompileProviderCredentials(t *testing.T) {
 			wantEgress: []string{"http://kagent-controller.kagent:8083", "https://api.anthropic.com:443"},
 		},
 		{
+			name: "Anthropic subscription OAuth token",
+			model: v1alpha3.ModelConfigSpec{Provider: v1alpha3.ModelProviderAnthropic, Model: "claude-sonnet-4-5",
+				APIKeySecret: "model-auth", APIKeySecretKey: "oauth-token",
+				Anthropic: &v1alpha3.AnthropicConfig{AuthMethod: v1alpha3.AnthropicAuthMethodOAuthToken}},
+			secretData: map[string][]byte{"oauth-token": []byte(credentialValue)},
+			wantEnv:    map[string]string{claudeconfig.ClaudeCodeOAuthTokenEnvName: translator.CredentialPlaceholder},
+			wantEgress: []string{"http://kagent-controller.kagent:8083", "https://api.anthropic.com:443"},
+		},
+		{
+			name: "Anthropic rejects unknown auth method",
+			model: v1alpha3.ModelConfigSpec{Provider: v1alpha3.ModelProviderAnthropic, Model: "claude-sonnet-4-5",
+				APIKeySecret: "model-auth", APIKeySecretKey: "api-key",
+				Anthropic: &v1alpha3.AnthropicConfig{AuthMethod: "unexpected"}},
+			secretData: map[string][]byte{"api-key": []byte(credentialValue)},
+			wantErr:    "authMethod \"unexpected\" is unsupported",
+		},
+		{
 			name: "Anthropic gateway",
 			model: v1alpha3.ModelConfigSpec{Provider: v1alpha3.ModelProviderAnthropic, Model: "claude-sonnet-4-5",
 				APIKeySecret: "model-auth", APIKeySecretKey: "api-key",
@@ -121,6 +138,18 @@ func TestCompileProviderCredentials(t *testing.T) {
 					t.Errorf("environment[%s] = %q, want %q", name, gotEnvironment[name], value)
 				}
 			}
+			if tt.model.Anthropic != nil && tt.model.Anthropic.AuthMethod == v1alpha3.AnthropicAuthMethodOAuthToken {
+				if _, found := gotEnvironment[claudeconfig.AnthropicAPIKeyEnvName]; found {
+					t.Fatal("OAuth-token configuration also set ANTHROPIC_API_KEY")
+				}
+				if len(revision.Credentials) != 1 {
+					t.Fatalf("OAuth credential bindings = %#v, want one", revision.Credentials)
+				}
+				binding := revision.Credentials[0]
+				if binding.Origin != "https://api.anthropic.com:443" || binding.Header != "authorization" || binding.Prefix != "Bearer " || binding.URI != "ate-secret://k8s.io/default/test/model-auth/oauth-token" {
+					t.Fatalf("OAuth credential binding = %#v", binding)
+				}
+			}
 			if gotEnvironment[claudeconfig.SandboxEnvName] != "1" {
 				t.Errorf("environment[%s] = %q, want %q", claudeconfig.SandboxEnvName, gotEnvironment[claudeconfig.SandboxEnvName], "1")
 			}
@@ -129,6 +158,11 @@ func TestCompileProviderCredentials(t *testing.T) {
 			}
 			if bytes.Contains(revision.ConfigJSON, []byte(credentialValue)) || bytes.Contains(revision.Provenance, []byte(credentialValue)) {
 				t.Fatal("compiled config or provenance contains credential material")
+			}
+			for _, variable := range revision.Environment {
+				if strings.Contains(variable.Value, credentialValue) {
+					t.Fatalf("runtime environment %q contains credential material", variable.Name)
+				}
 			}
 			if bytes.Contains(revision.Provenance, []byte(`"kind":"Secret"`)) {
 				t.Fatalf("provenance contains gateway-managed Secret: %s", revision.Provenance)
@@ -348,22 +382,60 @@ func TestCompileWholeServerMCPSelectionWarnings(t *testing.T) {
 		t.Fatalf("omitted selection warnings = %v", revision.Warnings)
 	}
 
+	compiledServers := func(t *testing.T, raw []byte) map[string]claudeconfig.MCPServer {
+		t.Helper()
+		var compiled claudeconfig.Config
+		if err := json.Unmarshal(raw, &compiled); err != nil {
+			t.Fatal(err)
+		}
+		return compiled.MCPServers
+	}
+	if tools := compiledServers(t, revision.ConfigJSON)["tools"].DisallowedTools; len(tools) != 0 {
+		t.Fatalf("omitted selection disallows %v", tools)
+	}
+
+	// A partial selection disallows the discovered tools it leaves out.
 	input.Root.MCPTools[0].Binding.Tools = []string{"one"}
 	revision, err = NewCompiler(krt.TestingDummyContext{}, reader, testRuntimeDefaults()).Compile(context.Background(), input)
 	if err != nil {
 		t.Fatalf("partial selection Compile() error = %v", err)
 	}
-	if len(revision.Warnings) != 1 || !strings.Contains(revision.Warnings[0], "exposing the whole server") {
+	if len(revision.Warnings) != 0 {
 		t.Fatalf("partial selection warnings = %v", revision.Warnings)
 	}
+	if got := compiledServers(t, revision.ConfigJSON)["tools"]; !reflect.DeepEqual(got.DisallowedTools, []string{"two"}) || !reflect.DeepEqual(got.Tools, []string{"one"}) {
+		t.Fatalf("partial selection compiled server = %#v, want tools [one] and disallowed [two]", got)
+	}
 
+	// A selected tool the server doesn't offer is reported, and the rest still holds.
+	input.Root.MCPTools[0].Binding.Tools = []string{"one", "three"}
+	revision, err = NewCompiler(krt.TestingDummyContext{}, reader, testRuntimeDefaults()).Compile(context.Background(), input)
+	if err != nil {
+		t.Fatalf("missing selection Compile() error = %v", err)
+	}
+	if len(revision.Warnings) != 1 || !strings.Contains(revision.Warnings[0], "does not offer selected tools [three]") {
+		t.Fatalf("missing selection warnings = %v", revision.Warnings)
+	}
+	if tools := compiledServers(t, revision.ConfigJSON)["tools"].DisallowedTools; !reflect.DeepEqual(tools, []string{"two"}) {
+		t.Fatalf("missing selection disallows %v, want [two]", tools)
+	}
+
+	// Without current discovery (or with it disabled) the selection still
+	// reaches the harness, which enforces it at call time.
+	input.Root.MCPTools[0].Binding.Tools = []string{"one"}
 	server.Status.ObservedGeneration = 0
 	revision, err = NewCompiler(krt.TestingDummyContext{}, reader, testRuntimeDefaults()).Compile(context.Background(), input)
 	if err != nil {
 		t.Fatalf("stale discovery Compile() error = %v", err)
 	}
-	if len(revision.Warnings) != 1 || !strings.Contains(revision.Warnings[0], "no current discovered tool set") {
+	if len(revision.Warnings) != 0 {
 		t.Fatalf("stale discovery warnings = %v", revision.Warnings)
+	}
+	if got := compiledServers(t, revision.ConfigJSON)["tools"]; !reflect.DeepEqual(got.Tools, []string{"one"}) || len(got.DisallowedTools) != 0 {
+		t.Fatalf("stale discovery compiled server = %#v", got)
+	}
+	if !slices.Contains(revision.EgressDestinations, "https://mcp.example.com:443") {
+		t.Fatalf("stale discovery dropped the server's egress: %v", revision.EgressDestinations)
 	}
 
 	server.Status.ObservedGeneration = server.Generation
@@ -407,8 +479,11 @@ func TestCompileWholeServerMCPSelectionWarnings(t *testing.T) {
 	if !compiled.MCPServers["tools"].RequireApproval {
 		t.Fatalf("approval-required MCP server = %#v", compiled.MCPServers["tools"])
 	}
-	if len(revision.Warnings) != 1 || !strings.Contains(revision.Warnings[0], "exposing the whole server") {
+	if len(revision.Warnings) != 0 {
 		t.Fatalf("approval-required partial selection warnings = %v", revision.Warnings)
+	}
+	if !reflect.DeepEqual(compiled.MCPServers["tools"].DisallowedTools, []string{"two"}) {
+		t.Fatalf("approval-required partial selection = %#v", compiled.MCPServers["tools"])
 	}
 }
 

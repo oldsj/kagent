@@ -156,12 +156,26 @@ config:
   # global.imageRegistry rewrites both packaged defaults and overrides set here.
   harnessImages: {}
   kubernetes: {}
+  # Scheduled refresh of ChatGPT subscription credentials referenced by
+  # ModelConfigs. Set chatgptImage to the Codex Harness image, pinned by digest,
+  # to enable it; that also grants the controller the credential-refresh role.
+  # Requires kubernetes.leaderElection.
+  # credentialRefresh:
+  #   chatgptImage: ghcr.io/oldsj/kagent-codex-harness@sha256:...
   server:
     auth:
+      # insecure, trusted-proxy, or service-account. service-account accepts only
+      # verified Kubernetes service accounts and runtime Actors, so the UI cannot
+      # sign in; it requires serviceAccount below.
       mode: insecure
       # Opt in to Kubernetes TokenReview authentication independently of the mode.
+      # Callers present a ServiceAccount token projected for the
+      # kagent-invocation audience. allowedSubjects, when set, admits only those
+      # service accounts.
       # serviceAccount:
       #   authority: kubernetes
+      #   allowedSubjects:
+      #     - system:serviceaccount:mainloop:mainloop
     # Serve gRPC reflection for tools such as grpcurl. Callers must pass the
     # configured authentication. `kagent install` enables it.
     grpcReflection: false
@@ -224,7 +238,8 @@ config:
     secure: true
   telemetry: {}
   runtimeDefaults:
-    # Limits for each agent runtime; Substrate requires both.
+    # Default limits for each agent runtime; a Harness overrides them with
+    # spec.resources. Substrate requires both.
     cpu: "1"
     memory: 1Gi
     # Set idleTimeout to suspend a session runtime that wakes without receiving

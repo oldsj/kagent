@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"regexp"
 	"sync"
 	"time"
 
@@ -55,6 +56,10 @@ type Executor struct {
 	continuation ContinuationStore
 	telemetry    tracing.RuntimeTelemetry
 	metrics      genAIMetrics
+	// effortLevels is the harness's valid reasoning-effort values for a
+	// per-turn override. An override outside this set is rejected before the
+	// turn starts.
+	effortLevels map[string]struct{}
 
 	mu sync.Mutex
 	// state serializes access to the Actor's one native conversation. It also
@@ -122,7 +127,16 @@ type executionSink struct {
 	compiled tracing.RuntimeTelemetry
 	// inferenceCalls and toolCalls count the agent's own calls in this segment.
 	inferenceCalls, toolCalls int64
+
+	// Health arrives from the runtime's observation goroutine. It is buffered
+	// here and published only from the execution goroutine that owns yield.
+	healthMu      sync.Mutex
+	health        []*a2atype.TaskArtifactUpdateEvent
+	healthDropped int
 }
+
+// healthBufferSize bounds health observations awaiting the execution goroutine.
+const healthBufferSize = 256
 
 var (
 	errBusy         = errors.New("runtime actor already has an active task")
@@ -131,8 +145,10 @@ var (
 
 // New constructs the shared executor used by native Harness implementations.
 // The telemetry contract supplies the content-capture policy this executor
-// enforces; its zero value leaves capture disabled.
-func New(runner Runner, continuation ContinuationStore, telemetry tracing.RuntimeTelemetry) (*Executor, error) {
+// enforces; its zero value leaves capture disabled. effortLevels lists the
+// harness's valid reasoning-effort values for a per-turn override; a harness
+// that omits it rejects every non-empty effort override.
+func New(runner Runner, continuation ContinuationStore, telemetry tracing.RuntimeTelemetry, effortLevels ...string) (*Executor, error) {
 	if runner == nil || continuation == nil {
 		return nil, fmt.Errorf("runner and continuation store are required")
 	}
@@ -144,7 +160,11 @@ func New(runner Runner, continuation ContinuationStore, telemetry tracing.Runtim
 		// Missing metrics must not stop the runtime, so the error is only reported.
 		otel.Handle(fmt.Errorf("create GenAI metrics: %w", err))
 	}
-	return &Executor{runner: runner, continuation: continuation, telemetry: telemetry, metrics: metrics}, nil
+	levels := make(map[string]struct{}, len(effortLevels))
+	for _, level := range effortLevels {
+		levels[level] = struct{}{}
+	}
+	return &Executor{runner: runner, continuation: continuation, telemetry: telemetry, metrics: metrics, effortLevels: levels}, nil
 }
 
 // Execute validates and serializes one A2A request onto the native Runner.
@@ -212,7 +232,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 			invocation.SetAttributes(tracing.RequestIdentity(reqCtx.ContextID, string(reqCtx.TaskID), resuming)...)
 		}
 
-		turn, err := validateRequest(reqCtx)
+		turn, err := e.validateRequest(reqCtx)
 		if err != nil {
 			fail("invalid_request", err)
 			return
@@ -328,6 +348,16 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 		if errors.As(runErr, &cancellationErr) {
 			active.cancelErr = cancellationErr
 		}
+		if runErr == nil || !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, errYieldStopped) {
+			// Health precedes the status it describes. A consumer that stops here
+			// abandons the stream like any other refused event.
+			if err := sink.flushHealth(ctx); err != nil {
+				if outcome.Pending != nil {
+					_ = outcome.Pending.Cancel(context.Background(), sink)
+				}
+				outcome, runErr = runtime.Outcome{}, err
+			}
+		}
 		if errors.Is(runErr, errYieldStopped) {
 			// The A2A event consumer stopped accepting events before execution
 			// finished. That is not a cancellation the client requested, so it is
@@ -335,8 +365,9 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 			result.Disposition = tracing.DispositionAbandoned
 			return
 		}
-		if runCtx.Err() != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)) && !errors.Is(runErr, runtime.ErrSessionAbandoned) {
-			// A dependency timeout alone is a runtime failure.
+		if runCtx.Err() != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) && !errors.Is(runCtx.Err(), context.DeadlineExceeded)) && !errors.Is(runErr, runtime.ErrSessionAbandoned) {
+			// A dependency timeout alone is a runtime failure, and so is this
+			// execution's own deadline: no cancel request will publish for it.
 			// Cancel yields the canceled event from its own request, so complete
 			// the invocation here rather than waiting for an event that this
 			// execution never produces.
@@ -354,8 +385,13 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 			result = tracing.Result{TaskState: string(a2atype.TaskStateFailed), Error: "runtime_error"}
 			endInvocation()
 			failureMessage := "Harness runtime execution failed"
+			var terminalFailure *runtime.TerminalFailure
 			if errors.Is(runErr, runtime.ErrSessionAbandoned) {
 				failureMessage = runtime.ErrSessionAbandoned.Error()
+			} else if errors.As(runErr, &terminalFailure) {
+				failureMessage = terminalFailure.PublicMessage()
+			} else if errors.Is(runErr, context.DeadlineExceeded) && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				failureMessage = "Harness execution deadline exceeded"
 			}
 			message := taskMessage(reqCtx, failureMessage)
 			apia2a.SetTimelinePosition(message, sink.nextTimelinePosition())
@@ -472,6 +508,9 @@ func (s *executionSink) TextDelta(event runtime.TextDelta) error {
 	if event.Text == "" {
 		return nil
 	}
+	if err := s.flushHealth(context.Background()); err != nil {
+		return err
+	}
 	// Capture keeps only the first bounded slice of this segment's text. Every
 	// delta still reaches the caller in full.
 	s.capture.Append(event.Text)
@@ -510,7 +549,68 @@ func (s *executionSink) ToolResult(event runtime.ToolResult) error {
 	return s.emitToolArtifact(part)
 }
 
+// Health buffers one orchestration health observation as an artifact named by
+// its schema. It may be called from another goroutine and never blocks.
+func (s *executionSink) Health(event runtime.HealthEvent) error {
+	if s.reqCtx == nil {
+		return nil // A cancellation sink publishes no artifacts.
+	}
+	if event.SchemaVersion != runtime.HealthSchema || event.EventID == "" || event.Sequence <= 0 {
+		return fmt.Errorf("runtime health event has invalid identity")
+	}
+	event.RuntimeSessionID, event.A2ATaskID = s.reqCtx.ContextID, string(s.reqCtx.TaskID)
+	// The task store clones data through gob; use the JSON object
+	// representation at this transport boundary rather than a Go concrete type.
+	encoded, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("encode health event: %w", err)
+	}
+	var data map[string]any
+	if err := json.Unmarshal(encoded, &data); err != nil {
+		return fmt.Errorf("decode health data: %w", err)
+	}
+	update := a2atype.NewArtifactEvent(s.reqCtx, a2atype.NewDataPart(data))
+	update.Artifact.ID = a2atype.ArtifactID(event.EventID)
+	update.Artifact.Name = runtime.HealthSchema
+	update.LastChunk = true
+	s.healthMu.Lock()
+	defer s.healthMu.Unlock()
+	if len(s.health) >= healthBufferSize {
+		// The consumer sees the sequence gap and reports incomplete coverage.
+		s.healthDropped++
+		return nil
+	}
+	s.health = append(s.health, update)
+	return nil
+}
+
+// flushHealth publishes buffered health artifacts. Only the execution
+// goroutine calls it, before its own events and before any status update.
+func (s *executionSink) flushHealth(ctx context.Context) error {
+	s.healthMu.Lock()
+	pending, dropped := s.health, s.healthDropped
+	s.health, s.healthDropped = nil, 0
+	s.healthMu.Unlock()
+	if dropped != 0 {
+		a2alog.Warn(ctx, "dropped runtime health observations", "count", dropped)
+	}
+	for _, update := range pending {
+		// Positions are assigned here, not in Health: only the execution
+		// goroutine may advance the timeline, and an artifact is ordered by
+		// when it is published. One artifact without a position leaves the
+		// whole task unordered for consumers.
+		apia2a.SetTimelinePosition(update.Artifact, s.nextTimelinePosition())
+		if !s.yield(update, nil) {
+			return errYieldStopped
+		}
+	}
+	return nil
+}
+
 func (s *executionSink) emitToolArtifact(part *a2atype.Part) error {
+	if err := s.flushHealth(context.Background()); err != nil {
+		return err
+	}
 	// Append relates deltas within one contiguous text run. Tool activity closes
 	// that run and is an agent-produced artifact of its own, matching the Go ADK's
 	// OutputArtifactPerEvent representation.
@@ -808,7 +908,7 @@ func (e *Executor) deactivate(task *activeTask) bool {
 	return task.cancelRequested
 }
 
-func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
+func (e *Executor) validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 	if reqCtx == nil || reqCtx.Message == nil {
 		return runtime.Turn{}, fmt.Errorf("A2A request message is required")
 	}
@@ -817,6 +917,10 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 	}
 	if reqCtx.Message.Role != a2atype.MessageRoleUser {
 		return runtime.Turn{}, fmt.Errorf("harness runtime accepts only user messages")
+	}
+	model, effort, err := e.turnOptions(reqCtx.Message)
+	if err != nil {
+		return runtime.Turn{}, err
 	}
 	if reqCtx.StoredTask != nil && requiresInput(reqCtx.StoredTask.Status.State) {
 		approvalRequest, err := apia2a.ParseToolApprovalRequest(reqCtx.StoredTask.Status.Message)
@@ -837,7 +941,7 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 			decision := response.Approvals[0]
 			return runtime.Turn{InputResponse: &runtime.ApprovalDecision{
 				ID: decision.ID, Approved: decision.Approved, RejectionReason: decision.RejectionReason,
-			}}, nil
+			}, Model: model, Effort: effort}, nil
 		}
 		askRequest, err := apia2a.ParseAskUserRequest(reqCtx.StoredTask.Status.Message)
 		if err != nil {
@@ -857,7 +961,7 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 		for index, answer := range response.Answers {
 			answers[index] = append([]string(nil), answer.Answer...)
 		}
-		return runtime.Turn{InputResponse: &runtime.AskUserResponse{ID: response.ID, Answers: answers}}, nil
+		return runtime.Turn{InputResponse: &runtime.AskUserResponse{ID: response.ID, Answers: answers}, Model: model, Effort: effort}, nil
 	}
 	if len(reqCtx.Message.Parts) != 1 || reqCtx.Message.Parts[0] == nil {
 		return runtime.Turn{}, fmt.Errorf("harness runtime accepts exactly one user text part")
@@ -866,7 +970,34 @@ func validateRequest(reqCtx *a2asrv.ExecutorContext) (runtime.Turn, error) {
 	if text == "" {
 		return runtime.Turn{}, fmt.Errorf("harness runtime accepts a non-empty text part")
 	}
-	return runtime.Turn{Prompt: text}, nil
+	return runtime.Turn{Prompt: text, Model: model, Effort: effort}, nil
+}
+
+// turnModelPattern bounds a per-turn model override to a conservative set of
+// characters common to model IDs and aliases across providers.
+var turnModelPattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]+$`)
+
+// maxTurnModelLength bounds a per-turn model override's length.
+const maxTurnModelLength = 200
+
+// turnOptions extracts and validates the optional per-turn model and
+// reasoning-effort overrides from the incoming message's metadata. A present
+// but empty value is treated the same as an absent key: use the configured
+// default. An invalid override is rejected here, before the turn starts.
+func (e *Executor) turnOptions(message *a2atype.Message) (model, effort string, err error) {
+	if value, ok := apia2a.TurnModel(message); ok && value != "" {
+		if len(value) > maxTurnModelLength || !turnModelPattern.MatchString(value) {
+			return "", "", a2atype.NewError(a2atype.ErrInvalidRequest, "turn model override is invalid")
+		}
+		model = value
+	}
+	if value, ok := apia2a.TurnEffort(message); ok && value != "" {
+		if _, allowed := e.effortLevels[value]; !allowed {
+			return "", "", a2atype.NewError(a2atype.ErrInvalidRequest, fmt.Sprintf("unsupported turn effort %q", value))
+		}
+		effort = value
+	}
+	return model, effort, nil
 }
 
 func requiresInput(state a2atype.TaskState) bool {
@@ -881,4 +1012,5 @@ func safeFailure(message string) string {
 }
 
 var _ runtime.EventSink = (*executionSink)(nil)
+var _ runtime.HealthSink = (*executionSink)(nil)
 var _ a2asrv.AgentExecutor = (*Executor)(nil)
