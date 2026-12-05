@@ -208,8 +208,11 @@ func TestNewMaterializesApprovalSettings(t *testing.T) {
 	}
 	args := strings.Join(runner.Args(runtime.Turn{Prompt: "test"}), "\n")
 	for _, required := range []string{
-		"--setting-sources\n\n",
+		// Only the adapter-owned user scope loads; the checkout supplies
+		// context and skills, never settings.
+		"--setting-sources\nuser\n",
 		"--add-dir\n" + filepath.Join(durableDir, "workspace"),
+		"--plugin-dir\n" + filepath.Join(ephemeralDir, "workspace-skills"),
 		"--settings\n" + filepath.Join(ephemeralDir, "settings.json"),
 		"--dangerously-skip-permissions",
 		"--permission-prompt-tool\nmcp__" + approvalMCPServerName + "__approve",
@@ -353,5 +356,23 @@ func TestLargeSystemPromptIsDeliveredThroughFile(t *testing.T) {
 	}
 	if slices.Contains(args, prompt) || slices.Contains(args, "--append-system-prompt") {
 		t.Fatal("system prompt is still passed inline")
+	}
+}
+
+func TestWorkspaceSkillsPluginLinksCheckoutSkills(t *testing.T) {
+	ephemeral, workspace := t.TempDir(), t.TempDir()
+	for range 2 { // A restart replaces the link rather than failing on it.
+		root, err := materializeWorkspaceSkills(ephemeral, workspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest, err := os.ReadFile(filepath.Join(root, ".claude-plugin", "plugin.json"))
+		if err != nil || string(manifest) != `{"name":"workspace"}` {
+			t.Fatalf("plugin manifest = %q, %v; want a name and no hooks or MCP servers", manifest, err)
+		}
+		target, err := os.Readlink(filepath.Join(root, "skills"))
+		if err != nil || target != filepath.Join(workspace, ".claude", "skills") {
+			t.Fatalf("skills link = %q, %v", target, err)
+		}
 	}
 }

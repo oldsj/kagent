@@ -39,6 +39,20 @@ Production runs retain Claude's native retry defaults. E2E fixtures opt into
 zero retries through an internal test switch while upstream denial handling
 still causes minutes of waiting.
 
+## Settings and workspace context
+
+Claude loads only its user setting source, the adapter-owned
+`CLAUDE_CONFIG_DIR`. Project and local settings are not loaded, because
+settings can run commands outside any tool call. The checkout still supplies
+context: `--add-dir` with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`
+loads its `CLAUDE.md` and `.claude/rules`, and its `.claude/skills` load as a
+harness-owned plugin (`workspace:<skill>`) that has no hooks or MCP servers.
+`CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1` keeps provider, credential, proxy and
+TLS variables in settings from redirecting model traffic. User-scope hooks are
+not disabled: the harness's own approval hooks arrive through `--settings`,
+and `disableAllHooks` would stop those too. The `--settings` ask rules still
+send protected tools to the permission prompt.
+
 ## Telemetry
 
 The driver passes each prompt to Claude Code on stdin as stream-JSON. When
