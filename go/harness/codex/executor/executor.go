@@ -51,7 +51,7 @@ func New(ctx context.Context, cfg Config) (a2asrv.AgentExecutor, error) {
 	if err != nil {
 		return nil, err
 	}
-	executor, err := runtimea2a.New(runner, store, parsed.RuntimeTelemetry)
+	executor, err := runtimea2a.New(runner, store, parsed.RuntimeTelemetry, config.EffortLevels...)
 	if err != nil {
 		return nil, err
 	}

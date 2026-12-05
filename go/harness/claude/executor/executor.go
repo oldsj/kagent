@@ -59,7 +59,7 @@ func New(ctx context.Context, cfg Config) (a2asrv.AgentExecutor, io.Closer, erro
 		_ = runner.Close()
 		return nil, nil, err
 	}
-	executor, err := runtimea2a.New(runner, store, parsed.RuntimeTelemetry)
+	executor, err := runtimea2a.New(runner, store, parsed.RuntimeTelemetry, config.EffortLevels...)
 	if err != nil {
 		_ = runner.Close()
 		return nil, nil, err
