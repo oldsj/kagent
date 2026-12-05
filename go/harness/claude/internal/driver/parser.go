@@ -49,6 +49,8 @@ type parser struct {
 	// emittedUsage sums the calls emitted since. A nil startUsage is unknown, so no UsageOnly event is sent.
 	startUsage   map[string]modelUsage
 	emittedUsage map[string]modelUsage
+	// health is nil when no consumer wants orchestration health.
+	health *healthProducer
 	// backgroundTasks holds the background tasks Claude has not yet reported
 	// to the conversation, by ID.
 	backgroundTasks map[string]taskPhase
@@ -251,6 +253,11 @@ type contentBlockRef struct {
 }
 
 func parseJSONL(ctx context.Context, r io.Reader, maxEventBytes int, startUsage map[string]modelUsage, seed *DeferredTool, emit func(Event) error) error {
+	return parseObservedJSONL(ctx, r, maxEventBytes, startUsage, seed, nil, emit)
+}
+
+// parseObservedJSONL also emits orchestration health when health is not nil.
+func parseObservedJSONL(ctx context.Context, r io.Reader, maxEventBytes int, startUsage map[string]modelUsage, seed *DeferredTool, health *healthProducer, emit func(Event) error) error {
 	if maxEventBytes <= 0 {
 		return fmt.Errorf("max event bytes must be positive")
 	}
@@ -258,7 +265,7 @@ func parseJSONL(ctx context.Context, r io.Reader, maxEventBytes int, startUsage 
 	defer close(done)
 	var arrived time.Time
 	p := newParser(func() time.Time { return arrived })
-	p.startUsage = startUsage
+	p.startUsage, p.health = startUsage, health
 	if seed != nil {
 		p.tools[seed.ID] = seed.Name
 		p.emittedToolCalls[seed.ID] = struct{}{}
@@ -285,7 +292,7 @@ func parseJSONL(ctx context.Context, r io.Reader, maxEventBytes int, startUsage 
 	if !p.terminal {
 		return fmt.Errorf("claude process exited without a terminal result event")
 	}
-	return nil
+	return p.health.finish(emit)
 }
 
 // waitingLines bounds the queue between the reader and parser. Beyond this limit,
@@ -348,6 +355,8 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 		Message    json.RawMessage       `json:"message"`
 		StopReason string                `json:"stop_reason"`
 		Deferred   *DeferredTool         `json:"deferred_tool_use"`
+		Usage      json.RawMessage       `json:"usage"`
+		UUID       string                `json:"uuid"`
 
 		ParentToolUseID string          `json:"parent_tool_use_id"`
 		ToolUseResult   json.RawMessage `json:"tool_use_result"`
@@ -359,6 +368,9 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 	}
 	if err := json.Unmarshal(line, &envelope); err != nil {
 		return fmt.Errorf("decode Claude event: %w", err)
+	}
+	if err := p.health.start(emit); err != nil {
+		return err
 	}
 	switch envelope.Type {
 	case "system":
@@ -409,6 +421,11 @@ func (p *parser) parseLine(ctx context.Context, line []byte, emit func(Event) er
 			return emit(Event{Kind: EventDeferred, SessionID: envelope.SessionID, Deferred: envelope.Deferred})
 		}
 		failed := envelope.IsError || envelope.Subtype != "success"
+		if envelope.ParentToolUseID == "" {
+			if err := p.health.usage(envelope.UUID, envelope.Usage, failed, emit); err != nil {
+				return err
+			}
+		}
 		var err error
 		if failed {
 			message := utils.SafeDiagnostic(envelope.Result)
@@ -819,6 +836,9 @@ func (p *parser) parseAssistant(raw json.RawMessage, parent, requestID string, l
 					p.openCall.End = p.now()
 				}
 			}
+			if err := p.health.tool(content.ID, content.Name, content.Input, false, false, emit); err != nil {
+				return err
+			}
 			if err := emit(Event{Kind: EventToolActivity, ToolID: content.ID, ToolName: content.Name, ToolPhase: "started", Metadata: content.Input, ParentToolID: parent}); err != nil {
 				return err
 			}
@@ -865,6 +885,9 @@ func (p *parser) parseUser(ctx context.Context, raw, toolUseResult json.RawMessa
 		}
 		// tool_use_result describes a single tool result, so it must not count twice.
 		toolUseResult = nil
+		if err := p.health.tool(content.ToolUseID, name, nil, true, content.IsError, emit); err != nil {
+			return err
+		}
 		if err := emit(Event{
 			Kind: EventToolActivity, ToolID: content.ToolUseID, ToolName: name,
 			ToolPhase: "completed", ToolResult: result, ToolError: content.IsError,

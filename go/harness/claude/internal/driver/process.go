@@ -255,12 +255,16 @@ func (d *ProcessDriver) run(ctx context.Context, turn runtime.Turn, sink runtime
 		return runtime.Outcome{}, err
 	}
 	started = true
+	var health *healthProducer
+	if _, observed := sink.(runtime.HealthSink); observed {
+		health = newHealthProducer(d.config.Workspace, d.config.ExpectedVersion, seed)
+	}
 	items := make(chan parseItem)
 	stopEmit := make(chan struct{})
 	parseDone := make(chan struct{})
 	go func() {
 		defer close(items)
-		parseErr := parseJSONL(ctx, stdout, d.config.MaxEventBytes, startUsage, seed, func(event Event) error {
+		parseErr := parseObservedJSONL(ctx, stdout, d.config.MaxEventBytes, startUsage, seed, health, func(event Event) error {
 			select {
 			case items <- parseItem{event: &event}:
 				return nil
@@ -406,6 +410,11 @@ func (d *ProcessDriver) consume(ctx context.Context, session *processSession, si
 			returnErr = &runtime.CancellationError{Err: returnErr}
 		}
 	}()
+	// Health is observation only: it never fails, delays or blocks cancellation
+	// of the turn it describes.
+	observer, _ := sink.(runtime.HealthSink)
+	health := startHealthPublisher(observer)
+	defer func() { health.close(ctx) }()
 	for {
 		if session.executionBudget.expired() {
 			return runtime.Outcome{}, runtime.NewTerminalFailure("Claude execution budget exceeded (approval wait time excluded)", errExecutionBudgetExceeded)
@@ -427,6 +436,9 @@ func (d *ProcessDriver) consume(ctx context.Context, session *processSession, si
 			}
 			if item.event != nil {
 				switch item.event.Kind {
+				case EventHealth:
+					health.publish(item.event.Health)
+					continue
 				case EventBackgroundTasks:
 					session.backgroundTasks = item.event.BackgroundTasks
 					session.holdPostResultGrace()

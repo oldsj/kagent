@@ -92,6 +92,13 @@ over surviving processes; the Actor must then be replaced. Kernels or syscall
 filters without pidfd support reject execution. Outside Linux the driver
 signals the leader's process group only, which is for development.
 
+**Health artifacts.** When the sink accepts them, each process emits
+`kagent.dev/orchestration-health/v1` artifacts: turn start and finish, tool
+start and finish with a coarse class, action and workspace-relative path, and
+a turn-total usage sample. They carry no arguments, output or prompts. Health
+is observation only: a slow or failing consumer never delays, fails or blocks
+cancellation of the turn.
+
 ## Settings and workspace context
 
 Claude loads only its user setting source, the adapter-owned
