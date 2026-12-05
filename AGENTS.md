@@ -152,6 +152,17 @@ named consumer, and drop a patch as soon as upstream carries the same behavior.
 | Patch | Consumer |
 | ----- | -------- |
 | Fork CI and image publishing (from #58, #64, #89, #97, #98, #106, #116) | infrastructure: every kagent image, chart and CRD pin |
+| Service-account-only auth mode and service-account allowlist (#59) | Mainloop's kagent control client and the other service-account callers (infrastructure prod values) |
+| Subscription auth: Claude OAuth token, ChatGPT account, credential refresh (#60) | infrastructure ModelConfigs for the Claude and Codex subscription Harnesses |
+| Claude settings scope and checkout skills (#61, part 3) | Mainloop workspaces: CLAUDE.md, skills and settings in the task checkout |
+| Claude process-tree supervision and turn bounds (#61, part 1) | every Claude turn Mainloop runs; no orphaned `claude -p` or stuck turn |
+| Orchestration-health artifacts from Claude turns (#61, part 2) | Mainloop's Insights page (orchestration-health artifacts) |
+| Per-turn model and effort override (#69, process driver and Codex only) | Mainloop /model, /effort, role defaults and delegate model/effort |
+| Harness `spec.resources` (#93) | infrastructure: per-Harness CPU and memory sizes |
+| Checkpoint replay never acknowledges a failed checkpoint (#94) | Mainloop's checkpoint client |
+| Claude user message with string content (#105) | every Claude turn (a replayed prompt failed the turn) |
+| `cause=runtime_capacity` on a not-accepted send (#114) | Mainloop's delivery retry when the worker pool is full |
+| Enforce a binding's MCP `tools` list for Claude (#121, #122) | infrastructure: OpenCozy's split ungated and approval bindings |
 
 ## 8. Contribution Requirements
 
