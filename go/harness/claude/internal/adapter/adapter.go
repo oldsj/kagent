@@ -105,6 +105,19 @@ func New(ctx context.Context, input Input) (*driver.ProcessDriver, error) {
 	// makes Claude ignore provider, auth, proxy, and TLS variables from the
 	// env of user settings.
 	environment = setEnvironment(environment, config.ProviderManagedByHostEnvName, "1")
+	for _, policy := range []struct {
+		name    string
+		allowed bool
+	}{
+		{config.DisableBackgroundTasksEnvName, cfg.AllowBackgroundTasks},
+		{config.DisableCronEnvName, cfg.AllowScheduledTasks},
+	} {
+		value := "1"
+		if policy.allowed {
+			value = "0"
+		}
+		environment = setEnvironment(environment, policy.name, value)
+	}
 	// TODO: REMOVE this test-only override and its reserved environment name once upstream
 	// denial handling permits bounded native retries: https://github.com/agent-substrate/substrate/issues/2663
 	// Alpha3 fixes musl DNS search fallback, but denied requests still retry for minutes.
@@ -168,9 +181,10 @@ func New(ctx context.Context, input Input) (*driver.ProcessDriver, error) {
 		StrictVersion: cfg.StrictVersion, Workspace: input.Workspace, Model: cfg.Model,
 		AppendSystemPromptFile: systemPromptPath, AgentsJSON: agentsJSON, MCPConfigPath: mcpConfigPath,
 		SettingsPath: settingsPath, PermissionPromptTool: permissionPromptTool, ApprovalBroker: approvalBroker,
-		PluginDirs: pluginDirs, Environment: environment,
+		PluginDirs: pluginDirs, DisallowedTools: cfg.DisallowedBuiltinTools(), Environment: environment,
 		MaxEventBytes: cfg.MaxEventBytes, MaxStderrBytes: cfg.MaxStderrBytes,
 		InterruptGrace: cfg.InterruptGrace(), AwaitTelemetry: awaitTelemetry,
+		PostResultGrace: cfg.PostResultGrace(), TurnTimeout: cfg.TurnTimeout(),
 	}), nil
 }
 

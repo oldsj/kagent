@@ -683,3 +683,41 @@ func TestDependencyCancellationReportsTaskFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminalFailureAndDeadlineReachTaskStatus(t *testing.T) {
+	deadline, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+	for _, test := range []struct {
+		name    string
+		ctx     context.Context
+		run     func(context.Context) error
+		message string
+	}{
+		{name: "vetted terminal failure", ctx: t.Context(), run: func(context.Context) error {
+			return runtime.NewTerminalFailure("provider rejected request", errors.New("exit status 1: raw stderr"))
+		}, message: "provider rejected request"},
+		{name: "terminal failure withholds credentials", ctx: t.Context(), run: func(context.Context) error {
+			return runtime.NewTerminalFailure("Authorization: Bearer abc", nil)
+		}, message: "upstream error (details withheld: possible credential)"},
+		// No cancel request publishes for an execution that outlives its own
+		// deadline, so the executor reports it.
+		{name: "execution deadline", ctx: deadline, run: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}, message: "Harness execution deadline exceeded"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			executor, err := New(fakeRunner{run: func(ctx context.Context, _ runtime.Turn, _ runtime.EventSink) (runtime.Outcome, error) {
+				return runtime.Outcome{}, test.run(ctx)
+			}}, &fakeContinuation{}, tracing.RuntimeTelemetry{})
+			require.NoError(t, err)
+			events, errs := collect(executor.Execute(test.ctx, requestContext("task-1", "hello")))
+			require.Empty(t, errs)
+			require.NotEmpty(t, events)
+			last := events[len(events)-1].(*a2atype.TaskStatusUpdateEvent)
+			require.Equal(t, a2atype.TaskStateFailed, last.Status.State)
+			require.Equal(t, test.message, last.Status.Message.Parts[0].Text())
+		})
+	}
+}
+

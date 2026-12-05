@@ -335,8 +335,9 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 			result.Disposition = tracing.DispositionAbandoned
 			return
 		}
-		if runCtx.Err() != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)) && !errors.Is(runErr, runtime.ErrSessionAbandoned) {
-			// A dependency timeout alone is a runtime failure.
+		if runCtx.Err() != nil && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) && !errors.Is(runCtx.Err(), context.DeadlineExceeded)) && !errors.Is(runErr, runtime.ErrSessionAbandoned) {
+			// A dependency timeout alone is a runtime failure, and so is this
+			// execution's own deadline: no cancel request will publish for it.
 			// Cancel yields the canceled event from its own request, so complete
 			// the invocation here rather than waiting for an event that this
 			// execution never produces.
@@ -354,8 +355,13 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.ExecutorContext) 
 			result = tracing.Result{TaskState: string(a2atype.TaskStateFailed), Error: "runtime_error"}
 			endInvocation()
 			failureMessage := "Harness runtime execution failed"
+			var terminalFailure *runtime.TerminalFailure
 			if errors.Is(runErr, runtime.ErrSessionAbandoned) {
 				failureMessage = runtime.ErrSessionAbandoned.Error()
+			} else if errors.As(runErr, &terminalFailure) {
+				failureMessage = terminalFailure.PublicMessage()
+			} else if errors.Is(runErr, context.DeadlineExceeded) && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				failureMessage = "Harness execution deadline exceeded"
 			}
 			message := taskMessage(reqCtx, failureMessage)
 			apia2a.SetTimelinePosition(message, sink.nextTimelinePosition())
