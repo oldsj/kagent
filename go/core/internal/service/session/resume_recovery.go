@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	apiv1 "github.com/kagent-dev/kagent/go/api/gen/kagent/api/v1"
 	"github.com/kagent-dev/kagent/go/core/internal/database"
 	"github.com/kagent-dev/kagent/go/core/internal/substrate"
 	"github.com/kagent-dev/kagent/go/pkg/logging"
@@ -240,4 +241,35 @@ func recordedActor(actor *ateapipb.Actor, generation *database.SessionGeneration
 
 func (w *ActorWorkflow) recordResumeRecoveryDrop(ctx context.Context, reason string) {
 	w.resumeRecoveryDrops.Add(ctx, 1, metric.WithAttributes(conv.KagentSessionResumeDropReasonKey.String(reason)))
+}
+
+// WakeRuntime resumes the Session's recorded Actor when it is suspended, as
+// Substrate ingress would for an interaction, and returns Substrate's error
+// unchanged so a caller can tell a full worker pool (ResourceExhausted) from
+// other failures. It keeps the Session READY and leaves lifecycle state
+// untouched; a concurrent idle suspend simply requires another wake.
+func (w *ActorWorkflow) WakeRuntime(ctx context.Context, session *apiv1.Session) error {
+	generation, err := w.store.GetSessionGeneration(ctx, session.GetId())
+	if err != nil {
+		return err
+	}
+	if generation.ActorUID == "" {
+		return nil
+	}
+	name := substrate.ActorName(session.GetId())
+	actor, err := w.actors.GetActor(ctx, generation.TemplateAtespace, name)
+	if err != nil {
+		return err
+	}
+	if !recordedActor(actor, generation, name) {
+		return fmt.Errorf("runtime Actor is not the Session's recorded runtime")
+	}
+	if actor.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		return nil
+	}
+	if err := w.actors.EnsureActorEgressPolicy(ctx, generation.TemplateAtespace, name, session.GetPreparedRevision()); err != nil {
+		return err
+	}
+	_, err = w.actors.ResumeActor(ctx, generation.TemplateAtespace, name)
+	return err
 }
