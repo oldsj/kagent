@@ -93,18 +93,18 @@ runs:
         # Builder name/version match the Makefile (BUILDKIT_VERSION) and the other
         # workflows (e.g. tag.yaml); kept as literals for consistency.
         name: kagent-builder-v0.23.0
-        version: v0.23.0
+        version: v0.39.1
         platforms: linux/amd64
         use: "true"
         driver-opts: network=host
     - name: Set up Helm
       if: steps.resolve.outputs.skip != 'true'
-      uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+      uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       with:
-        version: v3.18.0
+        version: v3.22.2
     - name: Install Kind
       if: steps.resolve.outputs.skip != 'true'
-      uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
+      uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
       with:
         install_only: true
     - name: Create Kind cluster
